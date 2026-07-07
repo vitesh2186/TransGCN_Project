@@ -331,20 +331,26 @@ MEAN = [0.485, 0.456, 0.406]
 STD  = [0.229, 0.224, 0.225]
 
 # ── File paths ────────────────────────────────────────────────────────────────
-CKPT_DN    = os.path.join("checkpoints", "DenseNet201_best.pth")
-CKPT_GCN   = os.path.join("checkpoints", "TransGCN_UNet_best.pth")
-CKPT_SWIN  = os.path.join("checkpoints", "SwinUNet_noGCN_best.pth")
-CKPT_NOLOV = os.path.join("checkpoints", "TransGCN_UNet_noLovasz_best.pth")
+# Anchored to this script's own folder (not the shell's cwd), so it doesn't
+# matter whether you run `streamlit run app.py` from inside app/ or
+# `streamlit run app/app.py` from the parent folder — checkpoints/outputs/logs
+# are always found as siblings of app.py.
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-OUT_DN    = os.path.join("outputs", "DenseNet201_test_results.json")
-OUT_GCN   = os.path.join("outputs", "TransGCN_UNet_test_results.json")
-OUT_SWIN  = os.path.join("outputs", "SwinUNet_noGCN_test_results.json")
-OUT_NOLOV = os.path.join("outputs", "TransGCN_UNet_noLovasz_test_results.json")
+CKPT_DN    = os.path.join(BASE_DIR, "checkpoints", "DenseNet201_best.pth")
+CKPT_GCN   = os.path.join(BASE_DIR, "checkpoints", "TransGCN_UNet_best.pth")
+CKPT_SWIN  = os.path.join(BASE_DIR, "checkpoints", "SwinUNet_noGCN_best.pth")
+CKPT_NOLOV = os.path.join(BASE_DIR, "checkpoints", "TransGCN_UNet_noLovasz_best.pth")
 
-LOG_DN    = os.path.join("logs", "DenseNet201_history.json")
-LOG_GCN   = os.path.join("logs", "TransGCN_UNet_history.json")
-LOG_SWIN  = os.path.join("logs", "SwinUNet_noGCN_history.json")
-LOG_NOLOV = os.path.join("logs", "TransGCN_UNet_noLovasz_history.json")
+OUT_DN    = os.path.join(BASE_DIR, "outputs", "DenseNet201_test_results.json")
+OUT_GCN   = os.path.join(BASE_DIR, "outputs", "TransGCN_UNet_test_results.json")
+OUT_SWIN  = os.path.join(BASE_DIR, "outputs", "SwinUNet_noGCN_test_results.json")
+OUT_NOLOV = os.path.join(BASE_DIR, "outputs", "TransGCN_UNet_noLovasz_test_results.json")
+
+LOG_DN    = os.path.join(BASE_DIR, "logs", "DenseNet201_history.json")
+LOG_GCN   = os.path.join(BASE_DIR, "logs", "TransGCN_UNet_history.json")
+LOG_SWIN  = os.path.join(BASE_DIR, "logs", "SwinUNet_noGCN_history.json")
+LOG_NOLOV = os.path.join(BASE_DIR, "logs", "TransGCN_UNet_noLovasz_history.json")
 
 # Paper / target reference values.
 # DenseNet and TransGCN are the two results reported in the manuscript.
