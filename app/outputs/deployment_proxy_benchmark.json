@@ -1,0 +1,14 @@
+{
+  "Swin+UNet (no GCN)": {
+    "flops_g": 20.944628992,
+    "params_m": 97.59144,
+    "cpu_latency_ms": 637.864410900147,
+    "cpu_latency_std": 91.90924186194604
+  },
+  "TransGCN-UNet": {
+    "flops_g": 21.207940096,
+    "params_m": 98.184336,
+    "cpu_latency_ms": 637.279007266261,
+    "cpu_latency_std": 100.0096490209934
+  }
+}
