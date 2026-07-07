@@ -1,6 +1,7 @@
 """
 SUIM Underwater Segmentation — Streamlit App
-Supports DenseNet-201 + UNet  and  TransGCN-UNet
+Supports DenseNet-201 + UNet, TransGCN-UNet, SwinUNet (No GCN),
+and TransGCN-UNet (No Lovász) — 4-way ablation comparison
 """
 
 import os, json, warnings
@@ -139,6 +140,14 @@ button[kind="header"] {
 .badge-transgcn {
     background: #ffedd5;
     color: #c2410c;
+}
+.badge-swin {
+    background: #dcfce7;
+    color: #15803d;
+}
+.badge-nolov {
+    background: #f3e8ff;
+    color: #7e22ce;
 }
 
 /* Section headers */
@@ -322,17 +331,37 @@ MEAN = [0.485, 0.456, 0.406]
 STD  = [0.229, 0.224, 0.225]
 
 # ── File paths ────────────────────────────────────────────────────────────────
-CKPT_DN  = os.path.join("checkpoints", "DenseNet201_best.pth")
-CKPT_GCN = os.path.join("checkpoints", "TransGCN_UNet_best.pth")
-OUT_DN   = os.path.join("outputs",     "DenseNet201_test_results.json")
-OUT_GCN  = os.path.join("outputs",     "TransGCN_UNet_test_results.json")
-LOG_DN   = os.path.join("logs",        "DenseNet201_history.json")
-LOG_GCN  = os.path.join("logs",        "TransGCN_UNet_history.json")
+CKPT_DN    = os.path.join("checkpoints", "DenseNet201_best.pth")
+CKPT_GCN   = os.path.join("checkpoints", "TransGCN_UNet_best.pth")
+CKPT_SWIN  = os.path.join("checkpoints", "SwinUNet_noGCN_best.pth")
+CKPT_NOLOV = os.path.join("checkpoints", "TransGCN_UNet_noLovasz_best.pth")
 
-# Paper reference values
+OUT_DN    = os.path.join("outputs", "DenseNet201_test_results.json")
+OUT_GCN   = os.path.join("outputs", "TransGCN_UNet_test_results.json")
+OUT_SWIN  = os.path.join("outputs", "SwinUNet_noGCN_test_results.json")
+OUT_NOLOV = os.path.join("outputs", "TransGCN_UNet_noLovasz_test_results.json")
+
+LOG_DN    = os.path.join("logs", "DenseNet201_history.json")
+LOG_GCN   = os.path.join("logs", "TransGCN_UNet_history.json")
+LOG_SWIN  = os.path.join("logs", "SwinUNet_noGCN_history.json")
+LOG_NOLOV = os.path.join("logs", "TransGCN_UNet_noLovasz_history.json")
+
+# Paper / target reference values.
+# DenseNet and TransGCN are the two results reported in the manuscript.
+# SwinUNet(noGCN) and TransGCN(noLovász) are ablation variants that don't have
+# an external "paper" number to compare against — their card shows the raw
+# measured metric only, with no delta-vs-paper badge.
 PAPER = {
     "DenseNet": {"miou": 66.79, "mf1": 84.85, "pix_acc": 91.50},
     "TransGCN": {"miou": 72.41, "mf1": 82.61, "pix_acc": 86.94},
+}
+
+# Friendly display names / colours used across charts, tabs, and badges
+MODEL_META = {
+    "DenseNet":  {"label": "DenseNet-201 + UNet",          "color": "#3b82f6", "badge": "badge-densenet"},
+    "TransGCN":  {"label": "TransGCN-UNet",                "color": "#f97316", "badge": "badge-transgcn"},
+    "SwinNoGCN": {"label": "SwinUNet (No GCN)",             "color": "#22c55e", "badge": "badge-swin"},
+    "NoLovasz":  {"label": "TransGCN-UNet (No Lovász)",     "color": "#a855f7", "badge": "badge-nolov"},
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -610,6 +639,95 @@ def load_transgcn(ckpt_path):
     except Exception as e:
         return None, str(e)
 
+
+# ── SwinUNet (No GCN) — ablation variant ───────────────────────────────────────
+# Identical Swin-Base encoder + UNet decoder as TransGCN-UNet, but the
+# EdgeConv/GCN bottleneck is removed entirely: C4 (1024-dim) feeds straight
+# into dec3 instead of first being projected through the GCN module.
+# This isolates the "+6.28pp mIoU from the Swin encoder swap" contribution
+# from the (small, -0.66pp) effect of the GCN branch.
+class SwinUNetNoGCN(nn.Module):
+    def __init__(self, num_classes=8):
+        super().__init__()
+        self.encoder = _SwinEncoderWrapper()
+
+        # dec3 now consumes C4 (1024) directly — no GCN projection to 256
+        self.dec3 = DecoderBlock(in_ch=1024, skip_ch=512, out_ch=512)
+        self.dec2 = DecoderBlock(in_ch=512,  skip_ch=256, out_ch=256)
+        self.dec1 = DecoderBlock(in_ch=256,  skip_ch=128, out_ch=128)
+
+        self.dec0 = nn.Sequential(
+            nn.ConvTranspose2d(128, 64, 2, stride=2),
+            nn.Conv2d(64, 64, 3, padding=1, bias=False),
+            nn.BatchNorm2d(64),
+            nn.GELU(),
+            nn.Conv2d(64, 64, 3, padding=1, bias=False),
+            nn.BatchNorm2d(64),
+            nn.GELU(),
+        )
+
+        self.seg_head  = nn.Conv2d(64,  num_classes, 1)
+        self.aux3_head = nn.Conv2d(512, num_classes, 1)
+        self.aux2_head = nn.Conv2d(256, num_classes, 1)
+
+    def forward(self, x):
+        orig_size = x.shape[-2:]
+        c1, c2, c3, c4 = self.encoder(x)
+
+        d3 = self.dec3(c4, c3)   # C4 goes straight into the decoder, no GCN
+        d2 = self.dec2(d3, c2)
+        d1 = self.dec1(d2, c1)
+        d0 = self.dec0(d1)
+
+        seg = F.interpolate(self.seg_head(d0), orig_size,
+                            mode="bilinear", align_corners=False)
+        return seg, self.aux3_head(d3), self.aux2_head(d2)
+
+
+@st.cache_resource
+def load_swin_nogcn(ckpt_path):
+    try:
+        raw = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+        state = raw.get("model_state_dict", raw) if isinstance(raw, dict) else raw
+
+        model = SwinUNetNoGCN(num_classes=NUM_CLASSES)
+        missing, unexpected = model.load_state_dict(state, strict=False)
+
+        ignorable = {"num_batches_tracked", "running_mean", "running_var"}
+        critical_missing = [m for m in missing if not any(ig in m for ig in ignorable)]
+
+        model.eval()
+        if critical_missing:
+            return model, f"⚠️ Minor missing keys: {critical_missing[:5]}"
+        return model, None
+    except Exception as e:
+        return None, str(e)
+
+
+# ── TransGCN-UNet (No Lovász) — ablation variant ────────────────────
+# Same exact architecture as TransGCNUNet (Swin encoder + GCN bottleneck +
+# UNet decoder) — the only difference is the training loss: Dice + Focal
+# only, with the Lovász-Softmax term removed. Reuses the TransGCNUNet class
+# and simply points to a separately-trained checkpoint.
+@st.cache_resource
+def load_transgcn_nolovasz(ckpt_path):
+    try:
+        raw = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+        state = raw.get("model_state_dict", raw) if isinstance(raw, dict) else raw
+
+        model = TransGCNUNet(num_classes=NUM_CLASSES)
+        missing, unexpected = model.load_state_dict(state, strict=False)
+
+        ignorable = {"num_batches_tracked", "running_mean", "running_var"}
+        critical_missing = [m for m in missing if not any(ig in m for ig in ignorable)]
+
+        model.eval()
+        if critical_missing:
+            return model, f"⚠️ Minor missing keys: {critical_missing[:5]}"
+        return model, None
+    except Exception as e:
+        return None, str(e)
+
 # ─────────────────────────────────────────────────────────────────────────────
 # SEGMENTATION UTILITIES
 # ─────────────────────────────────────────────────────────────────────────────
@@ -690,6 +808,55 @@ def make_iou_bar_chart(dn_res, gcn_res):
     plt.tight_layout()
     return fig, dn_iou, gcn_iou
 
+def _extract_iou(res, fallback):
+    iou = [res.get(f"iou_{n}", res.get(f"iou_{i}", 0.)) * 100
+           for i, n in enumerate(CLASS_NAMES)]
+    return iou if sum(iou) > 0 else fallback
+
+def make_iou_bar_chart_4(dn_res, gcn_res, swin_res, nolov_res):
+    """4-way grouped bar chart across the full ablation suite."""
+    paper_dn  = [88.65, 78.73, 32.27, 66.46, 68.11, 63.41, 71.88, 64.80]
+    paper_gcn = [88.62, 82.01, 30.90, 78.91, 81.61, 66.90, 81.68, 68.62]
+
+    dn_iou    = _extract_iou(dn_res,    paper_dn)
+    gcn_iou   = _extract_iou(gcn_res,   paper_gcn)
+    swin_iou  = _extract_iou(swin_res,  [0.] * len(CLASS_NAMES))
+    nolov_iou = _extract_iou(nolov_res, [0.] * len(CLASS_NAMES))
+
+    series = [
+        (MODEL_META["DenseNet"]["label"],  dn_iou,    MODEL_META["DenseNet"]["color"]),
+        (MODEL_META["TransGCN"]["label"],  gcn_iou,   MODEL_META["TransGCN"]["color"]),
+        (MODEL_META["SwinNoGCN"]["label"], swin_iou,  MODEL_META["SwinNoGCN"]["color"]),
+        (MODEL_META["NoLovasz"]["label"],  nolov_iou, MODEL_META["NoLovasz"]["color"]),
+    ]
+    # Drop series that have no data at all (e.g. results json not generated yet)
+    series = [s for s in series if sum(s[1]) > 0]
+
+    n = len(series)
+    x = np.arange(len(CLASS_NAMES))
+    w = 0.8 / max(n, 1)
+    fig, ax = plt.subplots(figsize=(13, 5))
+    for i, (label, iou_vals, color) in enumerate(series):
+        offset = (i - (n - 1) / 2) * w
+        bars = ax.bar(x + offset, iou_vals, w, label=label, color=color, zorder=3)
+        for bar in bars:
+            ax.text(bar.get_x()+bar.get_width()/2, bar.get_height()+0.7,
+                    f"{bar.get_height():.1f}", ha="center", va="bottom",
+                    fontsize=7, color="#475569", rotation=90 if n > 2 else 0)
+    ax.set_xticks(x)
+    ax.set_xticklabels(SHORT, fontsize=11)
+    ax.set_ylabel("IoU (%)", fontsize=11, color="#475569")
+    ax.set_ylim(0, 112)
+    ax.grid(axis="y", color="#e2e8f0", linewidth=0.8, zorder=0)
+    ax.set_axisbelow(True)
+    for sp in ax.spines.values(): sp.set_visible(False)
+    ax.legend(frameon=False, fontsize=9, ncol=2)
+    ax.set_title("Per-class IoU — 4-model Ablation Comparison",
+                 fontsize=13, fontweight="bold", color="#0f172a", pad=10)
+    fig.patch.set_facecolor("white")
+    plt.tight_layout()
+    return fig, dict(zip([s[0] for s in series], [s[1] for s in series]))
+
 def make_training_curves(history, model_name, color):
     if not history or "train_loss" not in history:
         return None
@@ -754,12 +921,18 @@ with st.sidebar:
     st.markdown("---")
     st.markdown("### 📁 File Status")
     files = {
-        "DenseNet checkpoint": CKPT_DN,
-        "TransGCN checkpoint": CKPT_GCN,
-        "DenseNet results":    OUT_DN,
-        "TransGCN results":    OUT_GCN,
-        "DenseNet history":    LOG_DN,
-        "TransGCN history":    LOG_GCN,
+        "DenseNet checkpoint":  CKPT_DN,
+        "TransGCN checkpoint":  CKPT_GCN,
+        "SwinNoGCN checkpoint": CKPT_SWIN,
+        "NoLovász checkpoint":  CKPT_NOLOV,
+        "DenseNet results":     OUT_DN,
+        "TransGCN results":     OUT_GCN,
+        "SwinNoGCN results":    OUT_SWIN,
+        "NoLovász results":     OUT_NOLOV,
+        "DenseNet history":     LOG_DN,
+        "TransGCN history":     LOG_GCN,
+        "SwinNoGCN history":    LOG_SWIN,
+        "NoLovász history":     LOG_NOLOV,
     }
     for label, path in files.items():
         icon = "✅" if file_exists(path) else "⚠️"
@@ -768,7 +941,7 @@ with st.sidebar:
     st.markdown("---")
     st.markdown(
         "<div style='font-size:0.75rem;opacity:0.6;text-align:center'>"
-        "SUIM Dataset · 8 Classes<br>DenseNet-201 + TransGCN-UNet"
+        "SUIM Dataset · 8 Classes<br>4-Model Ablation Comparison"
         "</div>", unsafe_allow_html=True
     )
 
@@ -778,7 +951,8 @@ with st.sidebar:
 st.markdown("""
 <div class="hero">
   <h1>🌊 SUIM Underwater Scene Segmentation</h1>
-  <p>Comparing <strong>DenseNet-201 + UNet</strong> vs <strong>TransGCN-UNet</strong>
+  <p>Comparing <strong>DenseNet-201 + UNet</strong>, <strong>TransGCN-UNet</strong>,
+     <strong>SwinUNet (No GCN)</strong>, and <strong>TransGCN-UNet (No Lovász)</strong>
      on the SUIM benchmark · 8 semantic classes · mIoU up to 72.41%</p>
 </div>
 """, unsafe_allow_html=True)
@@ -786,16 +960,21 @@ st.markdown("""
 # ─────────────────────────────────────────────────────────────────────────────
 # LOAD DATA
 # ─────────────────────────────────────────────────────────────────────────────
-dn_res   = load_json(OUT_DN)
-gcn_res  = load_json(OUT_GCN)
-dn_hist  = load_json(LOG_DN)
-gcn_hist = load_json(LOG_GCN)
+dn_res     = load_json(OUT_DN)
+gcn_res    = load_json(OUT_GCN)
+swin_res   = load_json(OUT_SWIN)
+nolov_res  = load_json(OUT_NOLOV)
+
+dn_hist    = load_json(LOG_DN)
+gcn_hist   = load_json(LOG_GCN)
+swin_hist  = load_json(LOG_SWIN)
+nolov_hist = load_json(LOG_NOLOV)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # PAGE: OVERVIEW
 # ─────────────────────────────────────────────────────────────────────────────
 if page == "🏠 Overview":
-    # ── Key metrics ──────────────────────────────────────────────────────────
+    # ── Key metrics — paper-reported models ─────────────────────────────────
     c1, c2, c3, c4, c5, c6 = st.columns(6)
     metrics = [
         (c1, "DenseNet mIoU", dn_res.get("mean_iou", 0.6679)*100, PAPER["DenseNet"]["miou"], "%", "badge-densenet"),
@@ -810,13 +989,39 @@ if page == "🏠 Overview":
             delta_color = "normal" if val >= ref else "inverse"
             st.metric(label, f"{val:.1f}{unit}", f"{val-ref:+.1f}% vs paper")
 
+    # ── Key metrics — ablation variants (no external paper baseline) ────────
+    st.markdown("<br>", unsafe_allow_html=True)
+    a1, a2, a3, a4, a5, a6 = st.columns(6)
+    ablation_metrics = [
+        (a1, "SwinNoGCN mIoU",   swin_res.get("mean_iou", 0.0)*100),
+        (a2, "SwinNoGCN F1",     swin_res.get("mean_f1", 0.0)*100),
+        (a3, "SwinNoGCN PixAcc", swin_res.get("pixel_accuracy", 0.0)*100),
+        (a4, "NoLovász mIoU",    nolov_res.get("mean_iou", 0.0)*100),
+        (a5, "NoLovász F1",      nolov_res.get("mean_f1", 0.0)*100),
+        (a6, "NoLovász PixAcc",  nolov_res.get("pixel_accuracy", 0.0)*100),
+    ]
+    for col, label, val in ablation_metrics:
+        with col:
+            if val > 0:
+                st.metric(label, f"{val:.1f}%")
+            else:
+                st.metric(label, "—")
+    st.markdown(
+        '<div class="info-box">SwinUNet (No GCN) and TransGCN-UNet (No Lovász) are ablation '
+        'variants — run evaluation and drop their <code>*_test_results.json</code> into '
+        '<code>outputs/</code> to populate these cards.</div>',
+        unsafe_allow_html=True,
+    )
+
     st.markdown("<br>", unsafe_allow_html=True)
 
     # ── IoU chart ────────────────────────────────────────────────────────────
     st.markdown('<div class="section-header">📊 Per-class IoU Comparison</div>', unsafe_allow_html=True)
-    fig_iou, dn_iou, gcn_iou = make_iou_bar_chart(dn_res, gcn_res)
+    fig_iou, iou_by_model = make_iou_bar_chart_4(dn_res, gcn_res, swin_res, nolov_res)
     st.pyplot(fig_iou, use_container_width=True)
     plt.close(fig_iou)
+    dn_iou  = iou_by_model.get(MODEL_META["DenseNet"]["label"], [0.]*len(CLASS_NAMES))
+    gcn_iou = iou_by_model.get(MODEL_META["TransGCN"]["label"], [0.]*len(CLASS_NAMES))
 
     # ── Colour legend ────────────────────────────────────────────────────────
     st.markdown('<div class="section-header">🎨 Segmentation Class Colours</div>', unsafe_allow_html=True)
@@ -826,6 +1031,9 @@ if page == "🏠 Overview":
 
     # ── Comparison table ─────────────────────────────────────────────────────
     st.markdown('<div class="section-header">📋 Detailed Per-class Results</div>', unsafe_allow_html=True)
+    extra_labels = [l for l in iou_by_model.keys()
+                    if l not in (MODEL_META["DenseNet"]["label"], MODEL_META["TransGCN"]["label"])]
+    header_cols = "".join(f"<th>{lbl} IoU</th>" for lbl in extra_labels)
     table_rows = ""
     for i, (name, sh) in enumerate(zip(CLASS_NAMES, SHORT)):
         dn_v  = dn_iou[i]
@@ -833,16 +1041,17 @@ if page == "🏠 Overview":
         diff  = gcn_v - dn_v
         arrow = f"▲ +{diff:.1f}" if diff > 0 else (f"▼ {diff:.1f}" if diff < 0 else "—")
         color = "#16a34a" if diff > 0 else ("#dc2626" if diff < 0 else "#6b7280")
+        extra_cells = "".join(f"<td>{iou_by_model[lbl][i]:.1f}%</td>" for lbl in extra_labels)
         table_rows += (
             f"<tr><td><b>{sh}</b></td><td>{name}</td>"
             f"<td>{dn_v:.1f}%</td><td>{gcn_v:.1f}%</td>"
-            f"<td style='color:{color};font-weight:600'>{arrow}</td></tr>"
+            f"<td style='color:{color};font-weight:600'>{arrow}</td>{extra_cells}</tr>"
         )
     st.markdown(f"""
     <table class="styled-table">
       <thead><tr>
         <th>Code</th><th>Class</th>
-        <th>DenseNet IoU</th><th>TransGCN IoU</th><th>Difference</th>
+        <th>DenseNet IoU</th><th>TransGCN IoU</th><th>Difference</th>{header_cols}
       </tr></thead>
       <tbody>{table_rows}</tbody>
     </table>
@@ -878,10 +1087,18 @@ elif page == "🔍 Run Inference":
         pil_img = Image.open(uploaded)
         st.markdown("---")
 
-        model_choice = st.radio(
+        # Registry of runnable models: (display name, checkpoint, loader fn, input size, badge class)
+        INFERENCE_MODELS = {
+            MODEL_META["DenseNet"]["label"]:  (CKPT_DN,    load_densenet,           256, MODEL_META["DenseNet"]["badge"]),
+            MODEL_META["TransGCN"]["label"]:  (CKPT_GCN,   load_transgcn,           224, MODEL_META["TransGCN"]["badge"]),
+            MODEL_META["SwinNoGCN"]["label"]: (CKPT_SWIN,  load_swin_nogcn,        224, MODEL_META["SwinNoGCN"]["badge"]),
+            MODEL_META["NoLovasz"]["label"]:  (CKPT_NOLOV, load_transgcn_nolovasz, 224, MODEL_META["NoLovasz"]["badge"]),
+        }
+
+        model_choice = st.multiselect(
             "Run segmentation with:",
-            ["Both Models", "DenseNet-201 + UNet Only", "TransGCN-UNet Only"],
-            horizontal=True,
+            list(INFERENCE_MODELS.keys()),
+            default=list(INFERENCE_MODELS.keys()),
         )
 
         run_btn = st.button("🚀 Run Segmentation", use_container_width=False)
@@ -891,57 +1108,44 @@ elif page == "🔍 Run Inference":
         st.image(pil_img, use_container_width=False, width=420, caption=f"Uploaded: {uploaded.name}")
 
         if run_btn:
-            run_dn  = model_choice in ["Both Models", "DenseNet-201 + UNet Only"]
-            run_gcn = model_choice in ["Both Models", "TransGCN-UNet Only"]
-
             results = {}
 
-            if run_dn:
-                if not file_exists(CKPT_DN):
-                    st.markdown('<div class="warn-box">⚠️ DenseNet checkpoint not found at <code>checkpoints/DenseNet201_best.pth</code>. Place the .pth file there and restart.</div>', unsafe_allow_html=True)
-                else:
-                    with st.spinner("Loading DenseNet-201 model…"):
-                        dn_model, err = load_densenet(CKPT_DN)
-                    if err:
-                        st.error(f"DenseNet load error: {err}")
-                    else:
-                        with st.spinner("Running DenseNet-201 inference…"):
-                            tensor_dn, img_dn = preprocess_image(pil_img, 256)
-                            mask_dn = predict_mask(dn_model, tensor_dn, "densenet")
-                            color_dn = mask_to_color(mask_dn)
-                            overlay_dn = overlay_mask(img_dn, color_dn, overlay_alpha)
-                        results["DenseNet-201+UNet"] = {
-                            "img": img_dn, "mask": mask_dn,
-                            "color": color_dn, "overlay": overlay_dn,
-                        }
-                        st.success("✅ DenseNet-201 inference complete!")
+            for model_name in model_choice:
+                ckpt_path, loader_fn, in_size, badge_cls = INFERENCE_MODELS[model_name]
 
-            if run_gcn:
-                if not file_exists(CKPT_GCN):
-                    st.markdown('<div class="warn-box">⚠️ TransGCN checkpoint not found at <code>checkpoints/TransGCN_UNet_best.pth</code>. Place the .pth file there and restart.</div>', unsafe_allow_html=True)
-                else:
-                    with st.spinner("Loading TransGCN-UNet model (Swin-B)…"):
-                        gcn_model_inst, err = load_transgcn(CKPT_GCN)
-                    if err:
-                        st.error(f"TransGCN load error: {err}")
-                    else:
-                        with st.spinner("Running TransGCN-UNet inference…"):
-                            tensor_gcn, img_gcn = preprocess_image(pil_img, 224)
-                            mask_gcn = predict_mask(gcn_model_inst, tensor_gcn, "transgcn")
-                            color_gcn = mask_to_color(mask_gcn)
-                            overlay_gcn = overlay_mask(img_gcn, color_gcn, overlay_alpha)
-                        results["TransGCN-UNet"] = {
-                            "img": img_gcn, "mask": mask_gcn,
-                            "color": color_gcn, "overlay": overlay_gcn,
-                        }
-                        st.success("✅ TransGCN-UNet inference complete!")
+                if not file_exists(ckpt_path):
+                    st.markdown(
+                        f'<div class="warn-box">⚠️ {model_name} checkpoint not found at '
+                        f'<code>{ckpt_path}</code>. Place the .pth file there and restart.</div>',
+                        unsafe_allow_html=True,
+                    )
+                    continue
+
+                with st.spinner(f"Loading {model_name} model…"):
+                    model_inst, err = loader_fn(ckpt_path)
+                if err:
+                    st.error(f"{model_name} load error: {err}")
+                    continue
+
+                with st.spinner(f"Running {model_name} inference…"):
+                    tensor, img_resized = preprocess_image(pil_img, in_size)
+                    mask = predict_mask(model_inst, tensor, model_name)
+                    color = mask_to_color(mask)
+                    overlay = overlay_mask(img_resized, color, overlay_alpha)
+
+                results[model_name] = {
+                    "img": img_resized, "mask": mask,
+                    "color": color, "overlay": overlay,
+                    "badge_cls": badge_cls,
+                }
+                st.success(f"✅ {model_name} inference complete!")
 
             if results:
                 st.markdown("---")
                 st.markdown('<div class="section-header">🎯 Segmentation Results</div>', unsafe_allow_html=True)
 
                 for model_name, data in results.items():
-                    badge_cls = "badge-densenet" if "Dense" in model_name else "badge-transgcn"
+                    badge_cls = data["badge_cls"]
                     st.markdown(
                         f'<span class="model-badge {badge_cls}">{model_name}</span>',
                         unsafe_allow_html=True,
@@ -990,50 +1194,53 @@ elif page == "📊 Model Analytics":
     tab1, tab2, tab3 = st.tabs(["📈 IoU Comparison", "📋 Full Metrics Table", "🥧 Class Distribution"])
 
     with tab1:
-        fig_iou, dn_iou, gcn_iou = make_iou_bar_chart(dn_res, gcn_res)
+        fig_iou, iou_by_model = make_iou_bar_chart_4(dn_res, gcn_res, swin_res, nolov_res)
         st.pyplot(fig_iou, use_container_width=True)
         plt.close(fig_iou)
 
-        # Radar / summary insight
+        # Radar / summary insight — one card per model that has data
         st.markdown('<div class="section-header">🔎 Quick Insights</div>', unsafe_allow_html=True)
-        best_dn  = CLASS_NAMES[np.argmax(dn_iou)]
-        worst_dn = CLASS_NAMES[np.argmin(dn_iou)]
-        best_gcn  = CLASS_NAMES[np.argmax(gcn_iou)]
-        worst_gcn = CLASS_NAMES[np.argmin(gcn_iou)]
-        c1, c2 = st.columns(2)
-        with c1:
-            st.markdown(f"""
-            <div class="card">
-              <div class="card-title">DenseNet-201 + UNet</div>
-              <p style="margin:0.2rem 0;font-size:0.9rem">🏆 Best class: <b>{best_dn}</b> ({max(dn_iou):.1f}%)</p>
-              <p style="margin:0.2rem 0;font-size:0.9rem">⚠️ Worst class: <b>{worst_dn}</b> ({min(dn_iou):.1f}%)</p>
-              <p style="margin:0.2rem 0;font-size:0.9rem">Mean mIoU: <b>{np.mean(dn_iou):.2f}%</b></p>
-            </div>
-            """, unsafe_allow_html=True)
-        with c2:
-            st.markdown(f"""
-            <div class="card">
-              <div class="card-title">TransGCN-UNet</div>
-              <p style="margin:0.2rem 0;font-size:0.9rem">🏆 Best class: <b>{best_gcn}</b> ({max(gcn_iou):.1f}%)</p>
-              <p style="margin:0.2rem 0;font-size:0.9rem">⚠️ Worst class: <b>{worst_gcn}</b> ({min(gcn_iou):.1f}%)</p>
-              <p style="margin:0.2rem 0;font-size:0.9rem">Mean mIoU: <b>{np.mean(gcn_iou):.2f}%</b></p>
-            </div>
-            """, unsafe_allow_html=True)
+        insight_cols = st.columns(len(iou_by_model)) if iou_by_model else []
+        for col, (label, iou_vals) in zip(insight_cols, iou_by_model.items()):
+            with col:
+                best  = CLASS_NAMES[int(np.argmax(iou_vals))]
+                worst = CLASS_NAMES[int(np.argmin(iou_vals))]
+                st.markdown(f"""
+                <div class="card">
+                  <div class="card-title">{label}</div>
+                  <p style="margin:0.2rem 0;font-size:0.9rem">🏆 Best class: <b>{best}</b> ({max(iou_vals):.1f}%)</p>
+                  <p style="margin:0.2rem 0;font-size:0.9rem">⚠️ Worst class: <b>{worst}</b> ({min(iou_vals):.1f}%)</p>
+                  <p style="margin:0.2rem 0;font-size:0.9rem">Mean mIoU: <b>{np.mean(iou_vals):.2f}%</b></p>
+                </div>
+                """, unsafe_allow_html=True)
 
     with tab2:
-        c1, c2 = st.columns(2)
-        for col, name, res, paper in [
-            (c1, "DenseNet-201+UNet", dn_res, PAPER["DenseNet"]),
-            (c2, "TransGCN-UNet",    gcn_res, PAPER["TransGCN"]),
-        ]:
+        c1, c2, c3, c4 = st.columns(4)
+        model_cols = [
+            (c1, MODEL_META["DenseNet"]["label"],  dn_res,    PAPER.get("DenseNet")),
+            (c2, MODEL_META["TransGCN"]["label"],  gcn_res,   PAPER.get("TransGCN")),
+            (c3, MODEL_META["SwinNoGCN"]["label"], swin_res,  None),
+            (c4, MODEL_META["NoLovasz"]["label"],  nolov_res, None),
+        ]
+        for col, name, res, paper in model_cols:
             with col:
-                miou  = res.get("mean_iou", paper["miou"]/100) * 100
-                mf1   = res.get("mean_f1",  paper["mf1"]/100)  * 100
-                pxacc = res.get("pixel_accuracy", paper["pix_acc"]/100) * 100
                 st.markdown(f"#### {name}")
-                st.metric("mIoU",           f"{miou:.2f}%",  f"{miou - paper['miou']:+.2f}%")
-                st.metric("Mean F1",        f"{mf1:.2f}%",   f"{mf1  - paper['mf1']:+.2f}%")
-                st.metric("Pixel Accuracy", f"{pxacc:.2f}%", f"{pxacc - paper['pix_acc']:+.2f}%")
+                if paper is not None:
+                    miou  = res.get("mean_iou", paper["miou"]/100) * 100
+                    mf1   = res.get("mean_f1",  paper["mf1"]/100)  * 100
+                    pxacc = res.get("pixel_accuracy", paper["pix_acc"]/100) * 100
+                    st.metric("mIoU",           f"{miou:.2f}%",  f"{miou - paper['miou']:+.2f}%")
+                    st.metric("Mean F1",        f"{mf1:.2f}%",   f"{mf1  - paper['mf1']:+.2f}%")
+                    st.metric("Pixel Accuracy", f"{pxacc:.2f}%", f"{pxacc - paper['pix_acc']:+.2f}%")
+                elif res:
+                    miou  = res.get("mean_iou", 0.0) * 100
+                    mf1   = res.get("mean_f1", 0.0) * 100
+                    pxacc = res.get("pixel_accuracy", 0.0) * 100
+                    st.metric("mIoU", f"{miou:.2f}%")
+                    st.metric("Mean F1", f"{mf1:.2f}%")
+                    st.metric("Pixel Accuracy", f"{pxacc:.2f}%")
+                else:
+                    st.caption("No test_results.json found for this ablation variant yet.")
 
     with tab3:
         # Approx SUIM pixel distribution
@@ -1087,46 +1294,34 @@ elif page == "📊 Model Analytics":
 elif page == "📈 Training Curves":
     st.markdown('<div class="section-header">📈 Training History</div>', unsafe_allow_html=True)
 
-    tab1, tab2 = st.tabs(["DenseNet-201 + UNet", "TransGCN-UNet"])
+    curve_configs = [
+        (MODEL_META["DenseNet"]["label"],  dn_hist,    LOG_DN,    MODEL_META["DenseNet"]["color"]),
+        (MODEL_META["TransGCN"]["label"],  gcn_hist,   LOG_GCN,   MODEL_META["TransGCN"]["color"]),
+        (MODEL_META["SwinNoGCN"]["label"], swin_hist,  LOG_SWIN,  MODEL_META["SwinNoGCN"]["color"]),
+        (MODEL_META["NoLovasz"]["label"],  nolov_hist, LOG_NOLOV, MODEL_META["NoLovasz"]["color"]),
+    ]
 
-    with tab1:
-        if not dn_hist:
-            st.markdown(
-                '<div class="warn-box">Training history not found at <code>logs/DenseNet201_history.json</code>.</div>',
-                unsafe_allow_html=True,
-            )
-        else:
-            fig = make_training_curves(dn_hist, "DenseNet-201 + UNet", "#3b82f6")
-            if fig:
-                st.pyplot(fig, use_container_width=True)
-                plt.close(fig)
+    tabs = st.tabs([label for label, *_ in curve_configs])
 
-            # Best epoch
-            if "val_iou" in dn_hist and dn_hist["val_iou"]:
-                best_ep = int(np.argmax(dn_hist["val_iou"]))
-                c1, c2, c3 = st.columns(3)
-                c1.metric("Best Epoch",    f"#{best_ep+1}")
-                c2.metric("Best Val mIoU", f"{dn_hist['val_iou'][best_ep]*100:.2f}%")
-                c3.metric("Best Val F1",   f"{dn_hist['val_f1'][best_ep]*100:.2f}%")
+    for tab, (label, hist, log_path, color) in zip(tabs, curve_configs):
+        with tab:
+            if not hist:
+                st.markdown(
+                    f'<div class="warn-box">Training history not found at <code>{log_path}</code>.</div>',
+                    unsafe_allow_html=True,
+                )
+            else:
+                fig = make_training_curves(hist, label, color)
+                if fig:
+                    st.pyplot(fig, use_container_width=True)
+                    plt.close(fig)
 
-    with tab2:
-        if not gcn_hist:
-            st.markdown(
-                '<div class="warn-box">Training history not found at <code>logs/TransGCN_UNet_history.json</code>.</div>',
-                unsafe_allow_html=True,
-            )
-        else:
-            fig2 = make_training_curves(gcn_hist, "TransGCN-UNet", "#f97316")
-            if fig2:
-                st.pyplot(fig2, use_container_width=True)
-                plt.close(fig2)
-
-            if "val_iou" in gcn_hist and gcn_hist["val_iou"]:
-                best_ep2 = int(np.argmax(gcn_hist["val_iou"]))
-                c1, c2, c3 = st.columns(3)
-                c1.metric("Best Epoch",    f"#{best_ep2+1}")
-                c2.metric("Best Val mIoU", f"{gcn_hist['val_iou'][best_ep2]*100:.2f}%")
-                c3.metric("Best Val F1",   f"{gcn_hist['val_f1'][best_ep2]*100:.2f}%")
+                if "val_iou" in hist and hist["val_iou"]:
+                    best_ep = int(np.argmax(hist["val_iou"]))
+                    c1, c2, c3 = st.columns(3)
+                    c1.metric("Best Epoch",    f"#{best_ep+1}")
+                    c2.metric("Best Val mIoU", f"{hist['val_iou'][best_ep]*100:.2f}%")
+                    c3.metric("Best Val F1",   f"{hist['val_f1'][best_ep]*100:.2f}%")
 
 # ─────────────────────────────────────────────────────────────────────────────
 # PAGE: ABOUT
@@ -1165,6 +1360,38 @@ elif page == "ℹ️ About":
         </div>
         """, unsafe_allow_html=True)
 
+    st.markdown('<div class="section-header">🧪 Ablation Variants</div>', unsafe_allow_html=True)
+    c3, c4 = st.columns(2)
+    with c3:
+        st.markdown("""
+        <div class="card">
+          <div class="card-title">SwinUNet (No GCN)</div>
+          <ul style="font-size:0.9rem;color:#374151;padding-left:1.2rem;line-height:1.8">
+            <li>Same Swin-Base encoder + UNet decoder as TransGCN-UNet</li>
+            <li>EdgeConv/GCN bottleneck removed — C4 feeds decoder directly</li>
+            <li>Dice + Focal + Lovász loss (unchanged)</li>
+            <li>Isolates the encoder-swap contribution from the GCN branch</li>
+            <li>Ablation finding: Swin encoder swap alone → <b>+6.28pp mIoU</b>
+                (66.79% → ~73.07%), i.e. the GCN branch on top of it costs
+                <b>−0.66pp</b></li>
+          </ul>
+        </div>
+        """, unsafe_allow_html=True)
+
+    with c4:
+        st.markdown("""
+        <div class="card">
+          <div class="card-title">TransGCN-UNet (No Lovász)</div>
+          <ul style="font-size:0.9rem;color:#374151;padding-left:1.2rem;line-height:1.8">
+            <li>Identical architecture to TransGCN-UNet (Swin + GCN + UNet)</li>
+            <li>Trained with Dice + Focal loss only — Lovász-Softmax term removed</li>
+            <li>Isolates the contribution of the Lovász boundary term to mIoU/F1</li>
+            <li>Compare against TransGCN-UNet's full metrics in
+                <b>📊 Model Analytics</b> once test results are generated</li>
+          </ul>
+        </div>
+        """, unsafe_allow_html=True)
+
     st.markdown("""
     <div class="card">
       <div class="card-title">SUIM Dataset</div>
@@ -1183,16 +1410,22 @@ elif page == "ℹ️ About":
       <div class="card-title">Project Structure</div>
       <pre style="font-size:0.82rem;background:#f8fafc;padding:0.8rem;border-radius:8px;margin:0;color:#334155">
 Project/
-├── app.py                          ← this file
+├── app.py                                    ← this file
 ├── checkpoints/
 │   ├── DenseNet201_best.pth
-│   └── TransGCN_UNet_best.pth
+│   ├── TransGCN_UNet_best.pth
+│   ├── SwinUNet_noGCN_best.pth
+│   └── TransGCN_UNet_noLovasz_best.pth
 ├── outputs/
 │   ├── DenseNet201_test_results.json
-│   └── TransGCN_UNet_test_results.json
+│   ├── TransGCN_UNet_test_results.json
+│   ├── SwinUNet_noGCN_test_results.json      (optional)
+│   └── TransGCN_UNet_noLovasz_test_results.json (optional)
 └── logs/
     ├── DenseNet201_history.json
-    └── TransGCN_UNet_history.json</pre>
+    ├── TransGCN_UNet_history.json
+    ├── SwinUNet_noGCN_history.json
+    └── TransGCN_UNet_noLovasz_history.json</pre>
     </div>
     """, unsafe_allow_html=True)
 
