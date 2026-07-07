@@ -646,21 +646,40 @@ def load_transgcn(ckpt_path):
         return None, str(e)
 
 
+# ── Bottleneck (No GCN) — projection only, no EdgeConv graph layers ─────────
+# Checkpoint keys confirmed via dump: bottleneck.proj.{weight,bias} (256,1024)
+# and bottleneck.norm.{weight,bias} (256,). Same shape as the GCN module's own
+# proj+norm, but the ablation stops there — no EdgeConv/graph reasoning layers
+# follow. This is what actually differs from the full TransGCN-UNet: not the
+# projection itself, just the 3-layer EdgeConv stack after it.
+class _BottleneckModule(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.proj = nn.Linear(1024, 256, bias=True)
+        self.norm = nn.LayerNorm(256)
+
+    def forward(self, c4):
+        B, C, H, W = c4.shape
+        N = H * W
+        xf = c4.permute(0, 2, 3, 1).reshape(B, N, C)
+        xf = self.norm(self.proj(xf))
+        return xf.reshape(B, H, W, 256).permute(0, 3, 1, 2).contiguous()
+
+
 # ── SwinUNet (No GCN) — ablation variant ───────────────────────────────────────
-# Identical Swin-Base encoder + UNet decoder as TransGCN-UNet, but the
-# EdgeConv/GCN bottleneck is removed entirely: C4 (1024-dim) feeds straight
-# into dec3 instead of first being projected through the GCN module.
-# This isolates the "+6.28pp mIoU from the Swin encoder swap" contribution
-# from the (small, -0.66pp) effect of the GCN branch.
+# Same Swin-Base encoder + UNet decoder as TransGCN-UNet, and the same
+# 1024→256 bottleneck projection — but no EdgeConv/graph-reasoning layers
+# after the projection. Decoder shapes are therefore identical to the full
+# TransGCN-UNet (dec3 still takes 256 channels in).
 class SwinUNetNoGCN(nn.Module):
     def __init__(self, num_classes=8):
         super().__init__()
         self.encoder = _SwinEncoderWrapper()
+        self.bottleneck = _BottleneckModule()
 
-        # dec3 now consumes C4 (1024) directly — no GCN projection to 256
-        self.dec3 = DecoderBlock(in_ch=1024, skip_ch=512, out_ch=512)
-        self.dec2 = DecoderBlock(in_ch=512,  skip_ch=256, out_ch=256)
-        self.dec1 = DecoderBlock(in_ch=256,  skip_ch=128, out_ch=128)
+        self.dec3 = DecoderBlock(in_ch=256, skip_ch=512, out_ch=512)
+        self.dec2 = DecoderBlock(in_ch=512, skip_ch=256, out_ch=256)
+        self.dec1 = DecoderBlock(in_ch=256, skip_ch=128, out_ch=128)
 
         self.dec0 = nn.Sequential(
             nn.ConvTranspose2d(128, 64, 2, stride=2),
@@ -680,7 +699,8 @@ class SwinUNetNoGCN(nn.Module):
         orig_size = x.shape[-2:]
         c1, c2, c3, c4 = self.encoder(x)
 
-        d3 = self.dec3(c4, c3)   # C4 goes straight into the decoder, no GCN
+        b  = self.bottleneck(c4)   # (B, 256, H/32, W/32) — projection, no EdgeConv
+        d3 = self.dec3(b,  c3)
         d2 = self.dec2(d3, c2)
         d1 = self.dec1(d2, c1)
         d0 = self.dec0(d1)
