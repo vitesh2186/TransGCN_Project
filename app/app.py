@@ -4,7 +4,7 @@ Supports DenseNet-201 + UNet, TransGCN-UNet, SwinUNet (No GCN),
 and TransGCN-UNet (No Lovász) — 4-way ablation comparison
 """
 
-import os, json, warnings
+import os, json, re, warnings
 warnings.filterwarnings("ignore")
 
 import numpy as np
@@ -374,11 +374,18 @@ MODEL_META = {
 # HELPERS — JSON / checkpoint loading
 # ─────────────────────────────────────────────────────────────────────────────
 @st.cache_data
-def load_json(path):
+def _load_json_cached(path, mtime):
     if os.path.exists(path):
         with open(path) as f:
             return json.load(f)
     return {}
+
+def load_json(path):
+    """Reads path fresh whenever its mtime changes, instead of serving a
+    stale st.cache_data result from before the file existed / was last
+    edited (cache_data only keys off `path`, not file contents)."""
+    mtime = os.path.getmtime(path) if os.path.exists(path) else None
+    return _load_json_cached(path, mtime)
 
 def file_exists(path):
     return os.path.exists(path)
@@ -799,11 +806,29 @@ def get_class_percentages(mask):
 # ─────────────────────────────────────────────────────────────────────────────
 # PLOTTING HELPERS
 # ─────────────────────────────────────────────────────────────────────────────
+def _normalize_class_key(s):
+    """Normalize a class-name key so that formatting differences across
+    test_results.json exports (newlines vs spaces, '&' vs 'and'/'And' vs '/',
+    case) don't break the lookup."""
+    s = s.replace("\n", " ")
+    s = re.sub(r"\s+(and|&)\s+", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"[^a-z0-9]", "", s.lower())
+    return s
+
+def _lookup_iou(res, class_name, index):
+    """Robustly find the per-class IoU value in a results dict, regardless
+    of exactly how that export spelled/punctuated the class name."""
+    target = _normalize_class_key(class_name)
+    for k, v in res.items():
+        if not k.startswith("iou_"):
+            continue
+        if _normalize_class_key(k[len("iou_"):]) == target:
+            return v
+    return res.get(f"iou_{index}", 0.)
+
 def make_iou_bar_chart(dn_res, gcn_res):
-    dn_iou  = [dn_res.get(f"iou_{n}", dn_res.get(f"iou_{i}", 0.)) * 100
-               for i, n in enumerate(CLASS_NAMES)]
-    gcn_iou = [gcn_res.get(f"iou_{n}", gcn_res.get(f"iou_{i}", 0.)) * 100
-               for i, n in enumerate(CLASS_NAMES)]
+    dn_iou  = [_lookup_iou(dn_res,  n, i) * 100 for i, n in enumerate(CLASS_NAMES)]
+    gcn_iou = [_lookup_iou(gcn_res, n, i) * 100 for i, n in enumerate(CLASS_NAMES)]
 
     # fallback to paper values if all zeros
     paper_dn  = [88.65, 78.73, 32.27, 66.46, 68.11, 63.41, 71.88, 64.80]
@@ -835,8 +860,7 @@ def make_iou_bar_chart(dn_res, gcn_res):
     return fig, dn_iou, gcn_iou
 
 def _extract_iou(res, fallback):
-    iou = [res.get(f"iou_{n}", res.get(f"iou_{i}", 0.)) * 100
-           for i, n in enumerate(CLASS_NAMES)]
+    iou = [_lookup_iou(res, n, i) * 100 for i, n in enumerate(CLASS_NAMES)]
     return iou if sum(iou) > 0 else fallback
 
 def make_iou_bar_chart_4(dn_res, gcn_res, swin_res, nolov_res):
@@ -1005,10 +1029,10 @@ if page == "🏠 Overview":
     metrics = [
         (c1, "DenseNet mIoU", dn_res.get("mean_iou", 0.6679)*100, PAPER["DenseNet"]["miou"], "%", "badge-densenet"),
         (c2, "DenseNet F1",   dn_res.get("mean_f1",  0.8485)*100, PAPER["DenseNet"]["mf1"],  "%", "badge-densenet"),
-        (c3, "DenseNet PixAcc", dn_res.get("pixel_accuracy", 0.915)*100, PAPER["DenseNet"]["pix_acc"], "%", "badge-densenet"),
+        (c3, "DenseNet PixAcc", dn_res.get("pixel_acc", 0.915)*100, PAPER["DenseNet"]["pix_acc"], "%", "badge-densenet"),
         (c4, "TransGCN mIoU", gcn_res.get("mean_iou", 0.7241)*100, PAPER["TransGCN"]["miou"], "%", "badge-transgcn"),
         (c5, "TransGCN F1",   gcn_res.get("mean_f1",  0.8261)*100, PAPER["TransGCN"]["mf1"],  "%", "badge-transgcn"),
-        (c6, "TransGCN PixAcc", gcn_res.get("pixel_accuracy", 0.8694)*100, PAPER["TransGCN"]["pix_acc"], "%", "badge-transgcn"),
+        (c6, "TransGCN PixAcc", gcn_res.get("pixel_acc", 0.8694)*100, PAPER["TransGCN"]["pix_acc"], "%", "badge-transgcn"),
     ]
     for col, label, val, ref, unit, badge in metrics:
         with col:
@@ -1021,10 +1045,10 @@ if page == "🏠 Overview":
     ablation_metrics = [
         (a1, "SwinNoGCN mIoU",   swin_res.get("mean_iou", 0.0)*100),
         (a2, "SwinNoGCN F1",     swin_res.get("mean_f1", 0.0)*100),
-        (a3, "SwinNoGCN PixAcc", swin_res.get("pixel_accuracy", 0.0)*100),
+        (a3, "SwinNoGCN PixAcc", swin_res.get("pixel_acc", 0.0)*100),
         (a4, "NoLovász mIoU",    nolov_res.get("mean_iou", 0.0)*100),
         (a5, "NoLovász F1",      nolov_res.get("mean_f1", 0.0)*100),
-        (a6, "NoLovász PixAcc",  nolov_res.get("pixel_accuracy", 0.0)*100),
+        (a6, "NoLovász PixAcc",  nolov_res.get("pixel_acc", 0.0)*100),
     ]
     for col, label, val in ablation_metrics:
         with col:
@@ -1254,14 +1278,14 @@ elif page == "📊 Model Analytics":
                 if paper is not None:
                     miou  = res.get("mean_iou", paper["miou"]/100) * 100
                     mf1   = res.get("mean_f1",  paper["mf1"]/100)  * 100
-                    pxacc = res.get("pixel_accuracy", paper["pix_acc"]/100) * 100
+                    pxacc = res.get("pixel_acc", paper["pix_acc"]/100) * 100
                     st.metric("mIoU",           f"{miou:.2f}%",  f"{miou - paper['miou']:+.2f}%")
                     st.metric("Mean F1",        f"{mf1:.2f}%",   f"{mf1  - paper['mf1']:+.2f}%")
                     st.metric("Pixel Accuracy", f"{pxacc:.2f}%", f"{pxacc - paper['pix_acc']:+.2f}%")
                 elif res:
                     miou  = res.get("mean_iou", 0.0) * 100
                     mf1   = res.get("mean_f1", 0.0) * 100
-                    pxacc = res.get("pixel_accuracy", 0.0) * 100
+                    pxacc = res.get("pixel_acc", 0.0) * 100
                     st.metric("mIoU", f"{miou:.2f}%")
                     st.metric("Mean F1", f"{mf1:.2f}%")
                     st.metric("Pixel Accuracy", f"{pxacc:.2f}%")
