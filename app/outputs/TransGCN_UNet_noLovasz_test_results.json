@@ -1,0 +1,23 @@
+{
+  "model": "TransGCN_UNet_noLovasz",
+  "test_loss": 0.4290231466293335,
+  "mean_iou": 0.7161118175760263,
+  "mean_f1": 0.8133711737420541,
+  "pixel_acc": 0.871329284554731,
+  "iou_Waterbody Background": 0.8960881259995875,
+  "f1_Waterbody Background": 0.9451967065372388,
+  "iou_Human Divers": 0.8289384497649502,
+  "f1_Human Divers": 0.9064694876653536,
+  "iou_Aquatic Plants & Flora": 0.2108727793826627,
+  "f1_Aquatic Plants & Flora": 0.34829881879113944,
+  "iou_Wrecks & Ruins": 0.7625790158681514,
+  "f1_Wrecks & Ruins": 0.8652990975188095,
+  "iou_Robots & Instruments": 0.8349990671890408,
+  "f1_Robots & Instruments": 0.910081189815689,
+  "iou_Reefs & Invertebrates": 0.6684876394154533,
+  "f1_Reefs & Invertebrates": 0.8013096694556932,
+  "iou_Fish & Vertebrates": 0.8076297279559023,
+  "f1_Fish & Vertebrates": 0.893578718545621,
+  "iou_Sea-Floor & Rocks": 0.7192997350324619,
+  "f1_Sea-Floor & Rocks": 0.836735701606888
+}
